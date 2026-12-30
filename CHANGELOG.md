@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-30
+
+### Fixed
+
+- **Push subscriptions**
+  - Fanout assigns a unique message id per subscription copy (fixes SQLite PRIMARY KEY collision when publishing to 2+ subscriptions)
+  - Dead-letter delivery now routes to the dead-letter topic's subscriptions instead of an unread topic queue; `attempts` attribute counts correctly
+  - `dead_letter_policy.max_delivery_attempts` is honored for push retries
+  - Delivered messages are removed from the subscription queue; pending push deliveries are recovered on restart
+  - Deleted push subscriptions stop retrying; push deliveries dispatch concurrently and the delivery queue is bounded
+  - `pushEndpoint` is validated (HTTP/HTTPS); empty endpoint means pull subscription
+  - REST preserves `retryPolicy` and `pushConfig.attributes`; gRPC/SQLite store `attributes`
+  - `LCLQ_PUSH_WORKERS=0` is clamped to at least one worker
+- **Pub/Sub**
+  - `ListTopics` no longer returns subscription backing queues as topics
+  - REST `DeleteSubscription` deletes the backing queue; deleting a topic removes its subscriptions and their backing queues
+  - Duplicate `CreateSubscription` returns 409 / `ALREADY_EXISTS` and rolls back the created queue
+  - Subscription backing queues use a separate id namespace (`sub:{project}:{name}`), so topics and subscriptions can share a name and gRPC delete no longer deletes a same-named topic
+  - gRPC retry durations round sub-second values up and clamp negatives/overflow
+- **Database migrations**
+  - Restored the initial SQLite migration and added `20250103000000_add_push_config.sql`, with compatibility repair for databases created on 0.2.0-0.2.2
+  - Removed stale `src/storage/sqlite/schema.sql`
+
+### Changed
+
+- Dependencies updated (including `openssl-sys 0.9.119` for OpenSSL 4 support)
+
 ## [0.1.0] - 2025-10-28
 
 ### Added
