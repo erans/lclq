@@ -96,8 +96,7 @@ impl SqsRequest {
                 // MessageAttribute.1.Value.StringValue=SDK
                 if key == "MessageAttributes" {
                     if let Value::Object(attrs) = value {
-                        let mut index = 1;
-                        for (attr_name, attr_value) in attrs {
+                        for (index, (attr_name, attr_value)) in (1..).zip(attrs) {
                             params.insert(
                                 format!("MessageAttribute.{}.Name", index),
                                 attr_name.clone(),
@@ -132,8 +131,6 @@ impl SqsRequest {
                                     );
                                 }
                             }
-
-                            index += 1;
                         }
                         continue; // Don't add MessageAttributes itself
                     }

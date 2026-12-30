@@ -1210,8 +1210,18 @@ impl StorageBackend for SqliteBackend {
         .bind(config.ack_deadline_seconds as i64)
         .bind(config.enable_message_ordering)
         .bind(&config.filter)
-        .bind(config.dead_letter_policy.as_ref().map(|dlp| dlp.dead_letter_topic.clone()))
-        .bind(config.dead_letter_policy.as_ref().map(|dlp| dlp.max_delivery_attempts as i64))
+        .bind(
+            config
+                .dead_letter_policy
+                .as_ref()
+                .map(|dlp| dlp.dead_letter_topic.clone()),
+        )
+        .bind(
+            config
+                .dead_letter_policy
+                .as_ref()
+                .map(|dlp| dlp.max_delivery_attempts as i64),
+        )
         .bind(false) // retain_acked_messages - not in SubscriptionConfig yet
         .bind(config.message_retention_duration as i64)
         .bind(push_endpoint)

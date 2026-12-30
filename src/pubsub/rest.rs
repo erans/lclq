@@ -633,7 +633,10 @@ pub fn create_router(state: RestState) -> Router {
         // Topic endpoints
         .route(
             "/v1/projects/{project}/topics/{topic}",
-            put(create_topic).get(get_topic).delete(delete_topic).post(handle_topic_action),
+            put(create_topic)
+                .get(get_topic)
+                .delete(delete_topic)
+                .post(handle_topic_action),
         )
         .route("/v1/projects/{project}/topics", get(list_topics))
         // Subscription endpoints
