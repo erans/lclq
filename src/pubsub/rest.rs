@@ -125,19 +125,35 @@ impl RestState {
                 ));
             };
 
-        // Parse push config if present
-        let push_config = subscription
-            .push_config
-            .as_ref()
-            .map(|pc| crate::types::PushConfig {
-                endpoint: pc.push_endpoint.clone(),
-                retry_policy: Some(crate::types::RetryPolicy {
-                    min_backoff_seconds: 10,
-                    max_backoff_seconds: 600,
-                    max_attempts: 5,
-                }),
-                timeout_seconds: Some(30),
-            });
+        // Parse push config if present; an empty endpoint means a pull subscription
+        let push_config = match subscription.push_config.as_ref() {
+            Some(pc) if pc.push_endpoint.is_empty() => None,
+            Some(pc) => {
+                let config = crate::types::PushConfig {
+                    endpoint: pc.push_endpoint.clone(),
+                    retry_policy: Some(crate::types::RetryPolicy {
+                        min_backoff_seconds: subscription
+                            .retry_policy
+                            .as_ref()
+                            .and_then(|rp| rp.minimum_backoff.as_deref())
+                            .and_then(Self::parse_duration_seconds)
+                            .unwrap_or(10),
+                        max_backoff_seconds: subscription
+                            .retry_policy
+                            .as_ref()
+                            .and_then(|rp| rp.maximum_backoff.as_deref())
+                            .and_then(Self::parse_duration_seconds)
+                            .unwrap_or(600),
+                        max_attempts: 5,
+                    }),
+                    timeout_seconds: Some(30),
+                    attributes: pc.attributes.clone().unwrap_or_default(),
+                };
+                config.validate_endpoint()?;
+                Some(config)
+            }
+            None => None,
+        };
 
         Ok(crate::types::SubscriptionConfig {
             id: sub_id,
@@ -159,6 +175,11 @@ impl RestState {
             }),
             push_config,
         })
+    }
+
+    /// Parse a duration string like "10s" into seconds.
+    fn parse_duration_seconds(value: &str) -> Option<u32> {
+        value.strip_suffix('s')?.parse().ok()
     }
 
     /// Convert internal SubscriptionConfig to REST Subscription.
@@ -184,8 +205,21 @@ impl RestState {
         // Convert push config if present
         let push_config = config.push_config.as_ref().map(|pc| PushConfig {
             push_endpoint: pc.endpoint.clone(),
-            attributes: None,
+            attributes: if pc.attributes.is_empty() {
+                None
+            } else {
+                Some(pc.attributes.clone())
+            },
         });
+
+        let retry_policy = config
+            .push_config
+            .as_ref()
+            .and_then(|pc| pc.retry_policy.as_ref())
+            .map(|rp| RetryPolicy {
+                minimum_backoff: Some(format!("{}s", rp.min_backoff_seconds)),
+                maximum_backoff: Some(format!("{}s", rp.max_backoff_seconds)),
+            });
 
         Subscription {
             name: Some(config.name.clone()),
@@ -198,6 +232,7 @@ impl RestState {
             enable_message_ordering: Some(config.enable_message_ordering),
             expiration_policy: None,
             filter: config.filter.clone(),
+            retry_policy,
             dead_letter_policy: config
                 .dead_letter_policy
                 .as_ref()
@@ -463,6 +498,21 @@ pub struct Subscription {
     /// Dead letter policy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dead_letter_policy: Option<DeadLetterPolicy>,
+    /// Retry policy for push delivery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_policy: Option<RetryPolicy>,
+}
+
+/// Retry policy for push delivery.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryPolicy {
+    /// Minimum backoff duration (e.g. "1s").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum_backoff: Option<String>,
+    /// Maximum backoff duration (e.g. "600s").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maximum_backoff: Option<String>,
 }
 
 /// Push configuration for a subscription.
@@ -610,7 +660,17 @@ pub async fn start_rest_server(
 ) -> Result<()> {
     info!("Starting Pub/Sub REST server on {}", config.bind_address);
 
-    let state = RestState::new(backend, delivery_queue);
+    let (delivery_queue, push_worker_pool) = if let Some(queue) = delivery_queue {
+        (queue, None)
+    } else {
+        let queue = DeliveryQueue::new();
+        let pool =
+            crate::pubsub::push_worker::PushWorkerPool::new(None, queue.clone(), backend.clone());
+        crate::pubsub::push_worker::recover_pending_push_messages(backend.as_ref(), &queue).await;
+        (queue, Some(pool))
+    };
+
+    let state = RestState::new(backend, Some(delivery_queue));
     let app = create_router(state);
 
     let listener = tokio::net::TcpListener::bind(&config.bind_address).await?;
@@ -621,6 +681,10 @@ pub async fn start_rest_server(
             info!("Pub/Sub REST server shutting down");
         })
         .await?;
+
+    if let Some(pool) = push_worker_pool {
+        pool.shutdown().await;
+    }
 
     Ok(())
 }
@@ -741,6 +805,17 @@ async fn delete_topic(
 
     let topic_id = format!("{}:{}", project, topic);
 
+    // Remove the topic's subscriptions and their backing queues
+    if let Ok(subs) = state.backend.list_subscriptions().await {
+        for sub in subs.into_iter().filter(|s| s.topic_id == topic_id) {
+            let _ = state.backend.delete_subscription(&sub.id).await;
+            let _ = state
+                .backend
+                .delete_queue(&crate::pubsub::types::subscription_queue_id(&sub.id))
+                .await;
+        }
+    }
+
     // Delete from backend
     state.backend.delete_queue(&topic_id).await.map_err(|_| {
         ErrorResponse::new(
@@ -770,6 +845,7 @@ async fn list_topics(
     let topics: Vec<Topic> = configs
         .iter()
         .filter(|c| c.queue_type == crate::types::QueueType::PubSubTopic)
+        .filter(|c| c.name.contains("/topics/"))
         .filter(|c| {
             // Filter by project
             let parts: Vec<&str> = c.id.split(':').collect();
@@ -845,19 +921,24 @@ async fn publish(
         for sub in &topic_subscriptions {
             debug!("REST: Fanning out to subscription: {}", sub.id);
 
-            // Clone messages for this subscription (each subscription gets its own copy)
+            // Clone messages for this subscription (each subscription gets its own copy,
+            // with a unique id since messages.id is globally unique in SQLite)
             let sub_messages: Vec<_> = messages
                 .iter()
                 .map(|m| {
                     let mut msg = m.clone();
-                    msg.queue_id = sub.id.clone();
+                    msg.id = crate::types::MessageId::new();
+                    msg.queue_id = crate::pubsub::types::subscription_queue_id(&sub.id);
                     msg
                 })
                 .collect();
 
             let published = state
                 .backend
-                .send_messages(&sub.id, sub_messages)
+                .send_messages(
+                    &crate::pubsub::types::subscription_queue_id(&sub.id),
+                    sub_messages,
+                )
                 .await
                 .map_err(|e| {
                     ErrorResponse::new(
@@ -873,13 +954,11 @@ async fn publish(
             if message_ids.is_empty() {
                 message_ids = published.iter().map(|m| m.id.0.clone()).collect();
             }
-        }
 
-        // Enqueue push subscriptions for delivery
-        if let Some(ref queue) = state.delivery_queue {
-            for sub in &topic_subscriptions {
-                if sub.push_config.is_some() {
-                    for message in &messages {
+            // Enqueue push deliveries with the stored copies (matching ids)
+            if sub.push_config.is_some() {
+                if let Some(ref queue) = state.delivery_queue {
+                    for message in &published {
                         let task = DeliveryTask {
                             message: message.clone(),
                             subscription: Arc::new(sub.clone()),
@@ -890,7 +969,7 @@ async fn publish(
                     }
                     debug!(
                         "REST: Enqueued {} messages for push delivery to {}",
-                        messages.len(),
+                        published.len(),
                         sub.id
                     );
                 }
@@ -922,6 +1001,14 @@ async fn create_subscription(
             format!("Invalid subscription ID: {}", e),
         )
     })?;
+
+    let sub_id = format!("{}:{}", project, subscription);
+    if state.backend.get_subscription(&sub_id).await.is_ok() {
+        return Err(ErrorResponse::new(
+            StatusCode::CONFLICT,
+            format!("Subscription already exists: {}/{}", project, subscription),
+        ));
+    }
 
     // Set the name from path if not provided
     if payload.name.is_none() {
@@ -960,7 +1047,7 @@ async fn create_subscription(
 
     // Create a queue for this subscription to store its messages
     let sub_queue_config = crate::types::QueueConfig {
-        id: config.id.clone(),
+        id: crate::pubsub::types::subscription_queue_id(&config.id),
         name: config.name.clone(),
         queue_type: crate::types::QueueType::PubSubTopic, // Subscriptions use PubSubTopic queue type
         visibility_timeout: config.ack_deadline_seconds,
@@ -978,24 +1065,38 @@ async fn create_subscription(
         .backend
         .create_queue(sub_queue_config)
         .await
-        .map_err(|e| {
-            ErrorResponse::new(
+        .map_err(|e| match e {
+            crate::error::Error::QueueAlreadyExists(_) => ErrorResponse::new(
+                StatusCode::CONFLICT,
+                format!("Subscription already exists: {}/{}", project, subscription),
+            ),
+            e => ErrorResponse::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Failed to create subscription queue: {}", e),
-            )
+            ),
         })?;
 
     // Create subscription metadata in backend
-    let created_config = state
-        .backend
-        .create_subscription(config)
-        .await
-        .map_err(|e| {
-            ErrorResponse::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to create subscription: {}", e),
-            )
-        })?;
+    let created_config = match state.backend.create_subscription(config).await {
+        Ok(config) => config,
+        Err(e) => {
+            let _ = state
+                .backend
+                .delete_queue(&crate::pubsub::types::subscription_queue_id(&sub_id))
+                .await;
+            return Err(if e.to_string().contains("already exists") {
+                ErrorResponse::new(
+                    StatusCode::CONFLICT,
+                    format!("Subscription already exists: {}/{}", project, subscription),
+                )
+            } else {
+                ErrorResponse::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to create subscription: {}", e),
+                )
+            });
+        }
+    };
 
     let response_sub = RestState::config_to_subscription(&created_config);
     Ok(Json(response_sub))
@@ -1040,6 +1141,12 @@ async fn delete_subscription(
                 format!("Subscription not found: {}/{}", project, subscription),
             )
         })?;
+
+    // Delete the subscription's backing queue (messages included)
+    let _ = state
+        .backend
+        .delete_queue(&crate::pubsub::types::subscription_queue_id(&sub_id))
+        .await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1170,7 +1277,10 @@ async fn pull(
 
     let messages = state
         .backend
-        .receive_messages(&sub_id, options)
+        .receive_messages(
+            &crate::pubsub::types::subscription_queue_id(&sub_id),
+            options,
+        )
         .await
         .map_err(|e| {
             ErrorResponse::new(
@@ -1230,7 +1340,10 @@ async fn acknowledge(
     for ack_id in &payload.ack_ids {
         state
             .backend
-            .delete_message(&sub_id, ack_id)
+            .delete_message(
+                &crate::pubsub::types::subscription_queue_id(&sub_id),
+                ack_id,
+            )
             .await
             .map_err(|e| {
                 ErrorResponse::new(
@@ -1269,7 +1382,11 @@ async fn modify_ack_deadline(
     for ack_id in &payload.ack_ids {
         state
             .backend
-            .change_visibility(&sub_id, ack_id, payload.ack_deadline_seconds as u32)
+            .change_visibility(
+                &crate::pubsub::types::subscription_queue_id(&sub_id),
+                ack_id,
+                payload.ack_deadline_seconds as u32,
+            )
             .await
             .map_err(|e| {
                 ErrorResponse::new(
@@ -1915,6 +2032,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_delete_subscription_allows_recreate() {
+        let app = create_test_app();
+
+        send_request(
+            app.clone(),
+            Method::PUT,
+            "/v1/projects/test-project/topics/recreate-topic",
+            Some(serde_json::json!({})),
+        )
+        .await;
+
+        let body = serde_json::json!({
+            "topic": "projects/test-project/topics/recreate-topic"
+        });
+        let (status, _) = send_request(
+            app.clone(),
+            Method::PUT,
+            "/v1/projects/test-project/subscriptions/recreate-sub",
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = send_request(
+            app.clone(),
+            Method::DELETE,
+            "/v1/projects/test-project/subscriptions/recreate-sub",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, _) = send_request(
+            app,
+            Method::PUT,
+            "/v1/projects/test-project/subscriptions/recreate-sub",
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn test_delete_subscription_not_found() {
         let app = create_test_app();
 
@@ -2493,6 +2653,7 @@ mod tests {
             expiration_policy: None,
             filter: None,
             dead_letter_policy: None,
+            retry_policy: None,
         };
 
         let config = RestState::subscription_to_config(&subscription, "test", "test-sub").unwrap();
@@ -2520,6 +2681,7 @@ mod tests {
                 endpoint: "https://example.com/callback".to_string(),
                 retry_policy: None,
                 timeout_seconds: Some(30),
+                attributes: Default::default(),
             }),
         };
 
@@ -2817,5 +2979,262 @@ mod tests {
             task.subscription.push_config.as_ref().unwrap().endpoint,
             "http://localhost:9999/webhook"
         );
+    }
+
+    #[tokio::test]
+    async fn test_create_subscription_preserves_push_retry_policy_and_attributes() {
+        let app = create_test_app();
+
+        send_request(
+            app.clone(),
+            Method::PUT,
+            "/v1/projects/test-project/topics/retry-topic",
+            Some(serde_json::json!({})),
+        )
+        .await;
+
+        let (status, _) = send_request(
+            app.clone(),
+            Method::PUT,
+            "/v1/projects/test-project/subscriptions/retry-sub",
+            Some(serde_json::json!({
+                "topic": "projects/test-project/topics/retry-topic",
+                "pushConfig": {
+                    "pushEndpoint": "http://localhost:9999/hook",
+                    "attributes": {"x-source": "lclq"}
+                },
+                "retryPolicy": {
+                    "minimumBackoff": "1s",
+                    "maximumBackoff": "5s"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, sub) = send_request(
+            app,
+            Method::GET,
+            "/v1/projects/test-project/subscriptions/retry-sub",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(sub["pushConfig"]["attributes"]["x-source"], "lclq");
+        assert_eq!(sub["retryPolicy"]["minimumBackoff"], "1s");
+        assert_eq!(sub["retryPolicy"]["maximumBackoff"], "5s");
+    }
+
+    #[tokio::test]
+    async fn test_list_topics_excludes_subscription_queues() {
+        let app = create_test_app();
+
+        send_request(
+            app.clone(),
+            Method::PUT,
+            "/v1/projects/test-project/topics/only-topic",
+            Some(serde_json::json!({})),
+        )
+        .await;
+        send_request(
+            app.clone(),
+            Method::PUT,
+            "/v1/projects/test-project/subscriptions/only-sub",
+            Some(serde_json::json!({
+                "topic": "projects/test-project/topics/only-topic"
+            })),
+        )
+        .await;
+
+        let (status, response) =
+            send_request(app, Method::GET, "/v1/projects/test-project/topics", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let topics = response["topics"].as_array().unwrap();
+        assert_eq!(topics.len(), 1);
+        assert_eq!(topics[0]["name"], "projects/test-project/topics/only-topic");
+    }
+
+    #[tokio::test]
+    async fn test_create_subscription_validates_push_endpoint() {
+        let app = create_test_app();
+
+        send_request(
+            app.clone(),
+            Method::PUT,
+            "/v1/projects/test-project/topics/endpoint-topic",
+            Some(serde_json::json!({})),
+        )
+        .await;
+
+        let (status, _) = send_request(
+            app.clone(),
+            Method::PUT,
+            "/v1/projects/test-project/subscriptions/bad-endpoint-sub",
+            Some(serde_json::json!({
+                "topic": "projects/test-project/topics/endpoint-topic",
+                "pushConfig": {"pushEndpoint": "ftp://example.com/hook"}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // An empty push endpoint means a pull subscription
+        let (status, _) = send_request(
+            app.clone(),
+            Method::PUT,
+            "/v1/projects/test-project/subscriptions/empty-endpoint-sub",
+            Some(serde_json::json!({
+                "topic": "projects/test-project/topics/endpoint-topic",
+                "pushConfig": {"pushEndpoint": ""}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (_, sub) = send_request(
+            app,
+            Method::GET,
+            "/v1/projects/test-project/subscriptions/empty-endpoint-sub",
+            None,
+        )
+        .await;
+        assert!(sub.get("pushConfig").is_none() || sub["pushConfig"].is_null());
+    }
+
+    #[tokio::test]
+    async fn test_topic_and_subscription_can_share_a_name() {
+        let app = create_test_app();
+
+        let (status, _) = send_request(
+            app.clone(),
+            Method::PUT,
+            "/v1/projects/test-project/topics/orders",
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = send_request(
+            app.clone(),
+            Method::PUT,
+            "/v1/projects/test-project/subscriptions/orders",
+            Some(serde_json::json!({
+                "topic": "projects/test-project/topics/orders"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Deleting the subscription must not remove the topic
+        let (status, _) = send_request(
+            app.clone(),
+            Method::DELETE,
+            "/v1/projects/test-project/subscriptions/orders",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, topic) = send_request(
+            app,
+            Method::GET,
+            "/v1/projects/test-project/topics/orders",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(topic["name"], "projects/test-project/topics/orders");
+    }
+
+    #[tokio::test]
+    async fn test_duplicate_subscription_returns_conflict() {
+        let app = create_test_app();
+
+        send_request(
+            app.clone(),
+            Method::PUT,
+            "/v1/projects/test-project/topics/dup-topic",
+            Some(serde_json::json!({})),
+        )
+        .await;
+        let body = serde_json::json!({
+            "topic": "projects/test-project/topics/dup-topic"
+        });
+        let (status, _) = send_request(
+            app.clone(),
+            Method::PUT,
+            "/v1/projects/test-project/subscriptions/dup-sub",
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = send_request(
+            app,
+            Method::PUT,
+            "/v1/projects/test-project/subscriptions/dup-sub",
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn test_delete_topic_removes_subscriptions_and_backing_queues() {
+        let app = create_test_app();
+
+        send_request(
+            app.clone(),
+            Method::PUT,
+            "/v1/projects/test-project/topics/del-topic",
+            Some(serde_json::json!({})),
+        )
+        .await;
+        send_request(
+            app.clone(),
+            Method::PUT,
+            "/v1/projects/test-project/subscriptions/del-topic-sub",
+            Some(serde_json::json!({
+                "topic": "projects/test-project/topics/del-topic"
+            })),
+        )
+        .await;
+
+        let (status, _) = send_request(
+            app.clone(),
+            Method::DELETE,
+            "/v1/projects/test-project/topics/del-topic",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, _) = send_request(
+            app.clone(),
+            Method::GET,
+            "/v1/projects/test-project/subscriptions/del-topic-sub",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Recreating the topic and subscription with the same names must work
+        send_request(
+            app.clone(),
+            Method::PUT,
+            "/v1/projects/test-project/topics/del-topic",
+            Some(serde_json::json!({})),
+        )
+        .await;
+        let (status, _) = send_request(
+            app,
+            Method::PUT,
+            "/v1/projects/test-project/subscriptions/del-topic-sub",
+            Some(serde_json::json!({
+                "topic": "projects/test-project/topics/del-topic"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
     }
 }

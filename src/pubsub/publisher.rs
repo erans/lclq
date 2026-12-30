@@ -14,7 +14,7 @@ use crate::error::{Error, Result};
 use crate::pubsub::proto::publisher_server::Publisher;
 use crate::pubsub::proto::*;
 use crate::pubsub::push_queue::{DeliveryQueue, DeliveryTask};
-use crate::pubsub::types::{ResourceName, validate_topic_id};
+use crate::pubsub::types::{ResourceName, subscription_queue_id, validate_topic_id};
 use crate::storage::StorageBackend;
 use crate::types::{
     Message, MessageAttributeValue, MessageAttributes, MessageId, QueueConfig, QueueType,
@@ -254,12 +254,14 @@ impl Publisher for PublisherService {
             for sub in &topic_subscriptions {
                 debug!("Fanning out to subscription: {}", sub.id);
 
-                // Clone messages for this subscription (each subscription gets its own copy)
+                // Clone messages for this subscription (each subscription gets its own copy,
+                // with a unique id since messages.id is globally unique in SQLite)
                 let sub_messages: Vec<_> = messages
                     .iter()
                     .map(|m| {
                         let mut msg = m.clone();
-                        msg.queue_id = sub.id.clone();
+                        msg.id = MessageId::new();
+                        msg.queue_id = subscription_queue_id(&sub.id);
                         msg
                     })
                     .collect();
@@ -272,7 +274,7 @@ impl Publisher for PublisherService {
 
                 let published = self
                     .backend
-                    .send_messages(&sub.id, sub_messages)
+                    .send_messages(&subscription_queue_id(&sub.id), sub_messages)
                     .await
                     .map_err(|e| {
                         Status::internal(format!(
@@ -292,11 +294,13 @@ impl Publisher for PublisherService {
                 if message_ids.is_empty() {
                     message_ids = published.iter().map(|m| m.id.0.clone()).collect();
                 }
-            }
 
-            // Enqueue push subscriptions once for all messages and subscriptions
-            self.enqueue_push_subscriptions(&topic_subscriptions, &messages)
-                .await;
+                // Enqueue push deliveries with the stored copies (matching ids)
+                if sub.push_config.is_some() {
+                    self.enqueue_push_subscriptions(std::slice::from_ref(sub), &published)
+                        .await;
+                }
+            }
         }
 
         // Build response with message IDs
@@ -357,6 +361,7 @@ impl Publisher for PublisherService {
         let topics: Vec<Topic> = configs
             .iter()
             .filter(|c| c.queue_type == QueueType::PubSubTopic)
+            .filter(|c| c.name.contains("/topics/"))
             .filter(|c| {
                 // Filter by project
                 if let Ok(resource_name) = ResourceName::parse(&c.name) {
@@ -438,6 +443,17 @@ impl Publisher for PublisherService {
             resource_name.project(),
             resource_name.resource_id()
         );
+
+        // Remove the topic's subscriptions and their backing queues
+        if let Ok(subs) = self.backend.list_subscriptions().await {
+            for sub in subs.into_iter().filter(|s| s.topic_id == topic_id) {
+                let _ = self.backend.delete_subscription(&sub.id).await;
+                let _ = self
+                    .backend
+                    .delete_queue(&subscription_queue_id(&sub.id))
+                    .await;
+            }
+        }
 
         // Delete from backend
         self.backend
@@ -1013,7 +1029,7 @@ mod tests {
 
         // Create backing queue for subscription (subscriptions have their own message storage)
         let sub_queue_config = QueueConfig {
-            id: "test-project:test-sub".to_string(),
+            id: subscription_queue_id("test-project:test-sub"),
             name: "projects/test-project/subscriptions/test-sub".to_string(),
             queue_type: QueueType::PubSubTopic,
             visibility_timeout: 60,
@@ -1073,7 +1089,7 @@ mod tests {
         let messages = service
             .backend
             .receive_messages(
-                "test-project:test-sub",
+                &subscription_queue_id("test-project:test-sub"),
                 crate::types::ReceiveOptions {
                     max_messages: 10,
                     visibility_timeout: Some(30),
@@ -1373,7 +1389,7 @@ mod tests {
 
         // Create backing queue for subscription (subscriptions have their own message storage)
         let sub_queue_config = QueueConfig {
-            id: "test:test-sub".to_string(),
+            id: subscription_queue_id("test:test-sub"),
             name: "projects/test/subscriptions/test-sub".to_string(),
             queue_type: QueueType::PubSubTopic,
             visibility_timeout: 60,
@@ -1401,6 +1417,7 @@ mod tests {
                 endpoint: "https://example.com/webhook".to_string(),
                 retry_policy: Some(RetryPolicy::default()),
                 timeout_seconds: Some(30),
+                attributes: Default::default(),
             }),
         };
         backend.create_subscription(subscription).await.unwrap();

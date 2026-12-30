@@ -53,6 +53,9 @@ async fn test_sqlite_push_subscription() {
                 max_attempts: 5,
             }),
             timeout_seconds: Some(30),
+            attributes: [("x-source".to_string(), "lclq".to_string())]
+                .into_iter()
+                .collect(),
         }),
     };
 
@@ -79,6 +82,10 @@ async fn test_sqlite_push_subscription() {
     assert_eq!(retry.max_backoff_seconds, 600);
     assert_eq!(retry.max_attempts, 5);
     assert_eq!(push_config.timeout_seconds, Some(30));
+    assert_eq!(
+        push_config.attributes.get("x-source").map(String::as_str),
+        Some("lclq")
+    );
 }
 
 #[tokio::test]
@@ -181,6 +188,7 @@ async fn test_sqlite_list_subscriptions() {
             endpoint: "https://example.com/webhook".to_string(),
             retry_policy: None,
             timeout_seconds: None,
+            attributes: Default::default(),
         }),
     };
 
@@ -271,4 +279,73 @@ async fn test_sqlite_delete_subscription() {
 
     let result = backend.get_subscription(&sub.id).await;
     assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn test_sqlite_publish_to_two_subscriptions() {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use base64::Engine as _;
+    use lclq::pubsub::rest::{RestState, create_router};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let config = SqliteConfig {
+        database_path: "file:memdb_fanout_two_subs?mode=memory&cache=shared".to_string(),
+        max_connections: 5,
+    };
+    let backend = Arc::new(SqliteBackend::new(config).await.expect("backend"));
+    let app = create_router(RestState::new(backend, None));
+
+    async fn send(
+        app: axum::Router,
+        method: Method,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> StatusCode {
+        let mut req = Request::builder().method(method).uri(uri);
+        let bytes = if let Some(json) = body {
+            req = req.header("content-type", "application/json");
+            serde_json::to_vec(&json).unwrap()
+        } else {
+            Vec::new()
+        };
+        let response = app
+            .oneshot(req.body(Body::from(bytes)).unwrap())
+            .await
+            .unwrap();
+        response.status()
+    }
+
+    let status = send(
+        app.clone(),
+        Method::PUT,
+        "/v1/projects/test/topics/fanout-topic",
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    for sub in ["sub-one", "sub-two"] {
+        let status = send(
+            app.clone(),
+            Method::PUT,
+            &format!("/v1/projects/test/subscriptions/{sub}"),
+            Some(serde_json::json!({
+                "topic": "projects/test/topics/fanout-topic"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let data = base64::engine::general_purpose::STANDARD.encode("fanout");
+    let status = send(
+        app,
+        Method::POST,
+        "/v1/projects/test/topics/fanout-topic:publish",
+        Some(serde_json::json!({"messages": [{"data": data}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 }

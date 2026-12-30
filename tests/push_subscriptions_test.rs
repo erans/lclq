@@ -9,6 +9,7 @@ use lclq::pubsub::publisher::PublisherService;
 use lclq::pubsub::push_queue::DeliveryQueue;
 use lclq::pubsub::push_worker::PushWorkerPool;
 use lclq::pubsub::subscriber::SubscriberService;
+use lclq::storage::StorageBackend;
 use lclq::storage::memory::InMemoryBackend;
 use serde_json::Value;
 use std::sync::Arc;
@@ -130,6 +131,27 @@ async fn test_push_subscription_delivery() {
         .decode(data_b64)
         .unwrap();
     assert_eq!(std::str::from_utf8(&data).unwrap(), "Hello, Push!");
+
+    // The delivered message copy should be removed from the subscription queue
+    for _ in 0..50 {
+        if backend
+            .list_messages(&lclq::pubsub::types::subscription_queue_id("test:push-sub"))
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        backend
+            .list_messages(&lclq::pubsub::types::subscription_queue_id("test:push-sub"))
+            .await
+            .unwrap()
+            .is_empty(),
+        "delivered message should be deleted from the subscription queue"
+    );
 
     // Shutdown worker pool
     worker_pool.shutdown().await;

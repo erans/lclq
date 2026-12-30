@@ -183,6 +183,13 @@ pub async fn execute(
         );
         push_worker_pool = Some(worker_pool);
 
+        // Re-enqueue push deliveries that were pending before the restart
+        crate::pubsub::push_worker::recover_pending_push_messages(
+            storage_backend.as_ref(),
+            &delivery_queue,
+        )
+        .await;
+
         // Start Pub/Sub gRPC server in background
         let pubsub_grpc_shutdown_rx = shutdown_signal.subscribe();
         let pubsub_grpc_bind_address = bind_address.clone();

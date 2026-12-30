@@ -7,6 +7,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio::sync::Notify;
+use tracing::warn;
+
+/// Maximum number of pending push deliveries kept in memory.
+const DEFAULT_CAPACITY: usize = 10_000;
 
 /// A task for delivering a message to a push endpoint.
 #[derive(Debug, Clone)]
@@ -47,20 +51,36 @@ impl Ord for DeliveryTask {
 pub struct DeliveryQueue {
     queue: Arc<Mutex<BinaryHeap<DeliveryTask>>>,
     notify: Arc<Notify>,
+    capacity: usize,
 }
 
 impl DeliveryQueue {
     /// Create a new empty delivery queue.
     pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_CAPACITY)
+    }
+
+    /// Create a new empty delivery queue with a bounded capacity.
+    pub fn with_capacity(capacity: usize) -> Self {
         Self {
             queue: Arc::new(Mutex::new(BinaryHeap::new())),
             notify: Arc::new(Notify::new()),
+            capacity,
         }
     }
 
-    /// Enqueue a new delivery task.
+    /// Enqueue a new delivery task. Drops the task with a warning if the queue is full.
     pub async fn enqueue(&self, task: DeliveryTask) {
         let mut queue = self.queue.lock().await;
+        if queue.len() >= self.capacity {
+            warn!(
+                capacity = self.capacity,
+                subscription = %task.subscription.id,
+                "Push delivery queue is full, dropping message {}",
+                task.message.id
+            );
+            return;
+        }
         queue.push(task);
         drop(queue);
         self.notify.notify_one();
@@ -153,6 +173,7 @@ mod tests {
                 endpoint: "https://example.com/webhook".to_string(),
                 retry_policy: Some(RetryPolicy::default()),
                 timeout_seconds: Some(30),
+                attributes: Default::default(),
             }),
         })
     }
@@ -273,5 +294,31 @@ mod tests {
         assert!(dequeued.is_some());
         assert!(elapsed >= Duration::from_millis(50));
         assert!(elapsed < Duration::from_millis(200)); // Reasonable upper bound
+    }
+
+    #[tokio::test]
+    async fn test_delivery_queue_is_bounded() {
+        let queue = DeliveryQueue::with_capacity(1);
+        let sub = create_test_subscription();
+        queue
+            .enqueue(DeliveryTask {
+                message: create_test_message("first"),
+                subscription: sub.clone(),
+                attempt: 0,
+                scheduled_time: Instant::now(),
+            })
+            .await;
+        queue
+            .enqueue(DeliveryTask {
+                message: create_test_message("second"),
+                subscription: sub,
+                attempt: 0,
+                scheduled_time: Instant::now(),
+            })
+            .await;
+
+        assert_eq!(queue.len().await, 1);
+        let task = queue.dequeue_ready().await.unwrap();
+        assert_eq!(task.message.id.0, "first");
     }
 }

@@ -16,7 +16,7 @@
 use crate::error::Result;
 use crate::pubsub::proto::subscriber_server::Subscriber;
 use crate::pubsub::proto::*;
-use crate::pubsub::types::{ResourceName, validate_subscription_id};
+use crate::pubsub::types::{ResourceName, subscription_queue_id, validate_subscription_id};
 use crate::storage::StorageBackend;
 use crate::types::{QueueConfig, QueueType, ReceiveOptions, SubscriptionConfig};
 use base64::Engine;
@@ -29,6 +29,14 @@ use tracing::{debug, info};
 /// Subscriber service implementation.
 pub struct SubscriberService {
     backend: Arc<dyn StorageBackend>,
+}
+
+/// Convert a protobuf Duration into retry seconds: round sub-second values up,
+/// clamp negatives/huge values, and never go below `minimum`.
+fn retry_duration_seconds(duration: &prost_types::Duration, minimum: u32) -> u32 {
+    let secs = duration.seconds.max(0);
+    let secs = secs.saturating_add(i64::from(duration.nanos > 0));
+    (secs.min(u32::MAX as i64) as u32).max(minimum)
 }
 
 impl SubscriberService {
@@ -54,30 +62,37 @@ impl SubscriberService {
             topic_resource.resource_id()
         );
 
-        // Parse push config if present
-        let push_config = subscription.push_config.as_ref().map(|pc| {
-            let retry_policy = subscription.retry_policy.as_ref().map(|rp| {
-                crate::types::RetryPolicy {
-                    min_backoff_seconds: rp
-                        .minimum_backoff
-                        .as_ref()
-                        .map(|d| d.seconds as u32)
-                        .unwrap_or(10),
-                    max_backoff_seconds: rp
-                        .maximum_backoff
-                        .as_ref()
-                        .map(|d| d.seconds as u32)
-                        .unwrap_or(600),
-                    max_attempts: 5, // Not in proto, use default
-                }
-            });
+        // Parse push config if present; an empty endpoint means a pull subscription
+        let push_config = match subscription.push_config.as_ref() {
+            Some(pc) if pc.push_endpoint.is_empty() => None,
+            Some(pc) => {
+                let retry_policy = subscription.retry_policy.as_ref().map(|rp| {
+                    crate::types::RetryPolicy {
+                        min_backoff_seconds: rp
+                            .minimum_backoff
+                            .as_ref()
+                            .map(|d| retry_duration_seconds(d, 1))
+                            .unwrap_or(10),
+                        max_backoff_seconds: rp
+                            .maximum_backoff
+                            .as_ref()
+                            .map(|d| retry_duration_seconds(d, 1))
+                            .unwrap_or(600),
+                        max_attempts: 5, // Not in proto, use default
+                    }
+                });
 
-            crate::types::PushConfig {
-                endpoint: pc.push_endpoint.clone(),
-                retry_policy,
-                timeout_seconds: Some(30), // Default timeout
+                let config = crate::types::PushConfig {
+                    endpoint: pc.push_endpoint.clone(),
+                    retry_policy,
+                    timeout_seconds: Some(30), // Default timeout
+                    attributes: pc.attributes.clone(),
+                };
+                config.validate_endpoint()?;
+                Some(config)
             }
-        });
+            None => None,
+        };
 
         Ok(SubscriptionConfig {
             id: sub_id.clone(),
@@ -128,7 +143,7 @@ impl SubscriberService {
         // Serialize push config
         let push_config = config.push_config.as_ref().map(|pc| PushConfig {
             push_endpoint: pc.endpoint.clone(),
-            attributes: std::collections::HashMap::new(),
+            attributes: pc.attributes.clone(),
             authentication_method: None,
         });
 
@@ -210,12 +225,21 @@ impl Subscriber for SubscriberService {
             .map_err(|_| Status::not_found(format!("Topic not found: {}", subscription.topic)))?;
 
         // Convert to config
-        let config = Self::subscription_to_config(&subscription)
-            .map_err(|e| Status::internal(format!("Failed to convert subscription: {}", e)))?;
+        let config = Self::subscription_to_config(&subscription).map_err(|e| {
+            Status::invalid_argument(format!("Failed to convert subscription: {}", e))
+        })?;
+
+        let sub_id = config.id.clone();
+        if self.backend.get_subscription(&sub_id).await.is_ok() {
+            return Err(Status::already_exists(format!(
+                "Subscription already exists: {}",
+                subscription.name
+            )));
+        }
 
         // Create a queue for this subscription to store its messages
         let sub_queue_config = QueueConfig {
-            id: config.id.clone(),
+            id: subscription_queue_id(&config.id),
             name: config.name.clone(),
             queue_type: QueueType::PubSubTopic, // Subscriptions use PubSubTopic queue type
             visibility_timeout: config.ack_deadline_seconds,
@@ -232,14 +256,32 @@ impl Subscriber for SubscriberService {
         self.backend
             .create_queue(sub_queue_config)
             .await
-            .map_err(|e| Status::internal(format!("Failed to create subscription queue: {}", e)))?;
+            .map_err(|e| match e {
+                crate::error::Error::QueueAlreadyExists(_) => Status::already_exists(format!(
+                    "Subscription already exists: {}",
+                    subscription.name
+                )),
+                e => Status::internal(format!("Failed to create subscription queue: {}", e)),
+            })?;
 
         // Create the subscription metadata
-        let created_config = self
-            .backend
-            .create_subscription(config)
-            .await
-            .map_err(|e| Status::internal(format!("Failed to create subscription: {}", e)))?;
+        let created_config = match self.backend.create_subscription(config).await {
+            Ok(config) => config,
+            Err(e) => {
+                let _ = self
+                    .backend
+                    .delete_queue(&subscription_queue_id(&sub_id))
+                    .await;
+                return Err(if e.to_string().contains("already exists") {
+                    Status::already_exists(format!(
+                        "Subscription already exists: {}",
+                        subscription.name
+                    ))
+                } else {
+                    Status::internal(format!("Failed to create subscription: {}", e))
+                });
+            }
+        };
 
         let response_sub = Self::config_to_subscription(&created_config);
         Ok(Response::new(response_sub))
@@ -344,16 +386,19 @@ impl Subscriber for SubscriberService {
             resource_name.resource_id()
         );
 
-        // Delete the subscription queue first
-        let _ = self.backend.delete_queue(&sub_id).await; // Ignore errors if queue doesn't exist
-
-        // Delete subscription metadata
+        // Delete subscription metadata first
         self.backend
             .delete_subscription(&sub_id)
             .await
             .map_err(|_| {
                 Status::not_found(format!("Subscription not found: {}", req.subscription))
             })?;
+
+        // Then delete the subscription's backing queue
+        let _ = self
+            .backend
+            .delete_queue(&subscription_queue_id(&sub_id))
+            .await; // Ignore errors if queue doesn't exist
 
         Ok(Response::new(()))
     }
@@ -384,7 +429,11 @@ impl Subscriber for SubscriberService {
         // Modify visibility for each ack_id (receipt handle)
         for ack_id in &req.ack_ids {
             self.backend
-                .change_visibility(&sub_id, ack_id, req.ack_deadline_seconds as u32)
+                .change_visibility(
+                    &subscription_queue_id(&sub_id),
+                    ack_id,
+                    req.ack_deadline_seconds as u32,
+                )
                 .await
                 .map_err(|e| Status::internal(format!("Failed to modify ack deadline: {}", e)))?;
         }
@@ -419,7 +468,7 @@ impl Subscriber for SubscriberService {
         // Delete each message using ack_id (receipt handle)
         for ack_id in &req.ack_ids {
             self.backend
-                .delete_message(&sub_id, ack_id)
+                .delete_message(&subscription_queue_id(&sub_id), ack_id)
                 .await
                 .map_err(|e| Status::internal(format!("Failed to acknowledge message: {}", e)))?;
         }
@@ -461,7 +510,7 @@ impl Subscriber for SubscriberService {
 
         let messages = self
             .backend
-            .receive_messages(&sub_id, options)
+            .receive_messages(&subscription_queue_id(&sub_id), options)
             .await
             .map_err(|e| Status::internal(format!("Failed to pull messages: {}", e)))?;
 
@@ -575,7 +624,7 @@ impl Subscriber for SubscriberService {
                                 if !req.ack_ids.is_empty() {
                                     if let (Some(_topic), Some(sub_id)) = (&topic_id, &subscription_id) {
                                         for ack_id in &req.ack_ids {
-                                            if let Err(e) = backend.delete_message(sub_id, ack_id).await {
+                                            if let Err(e) = backend.delete_message(&subscription_queue_id(sub_id), ack_id).await {
                                                 debug!("Failed to acknowledge message {}: {}", ack_id, e);
                                             }
                                         }
@@ -587,7 +636,7 @@ impl Subscriber for SubscriberService {
                                     if let (Some(_topic), Some(sub_id)) = (&topic_id, &subscription_id) {
                                         for (i, ack_id) in req.modify_deadline_ack_ids.iter().enumerate() {
                                             let deadline = req.modify_deadline_seconds.get(i).copied().unwrap_or(10);
-                                            if let Err(e) = backend.change_visibility(sub_id, ack_id, deadline as u32).await {
+                                            if let Err(e) = backend.change_visibility(&subscription_queue_id(sub_id), ack_id, deadline as u32).await {
                                                 debug!("Failed to modify deadline for {}: {}", ack_id, e);
                                             }
                                         }
@@ -612,7 +661,7 @@ impl Subscriber for SubscriberService {
                                 message_attribute_names: vec![],
                             };
 
-                            match backend.receive_messages(sub_id, options).await {
+                            match backend.receive_messages(&subscription_queue_id(sub_id), options).await {
                                 Ok(messages) => {
                                     if !messages.is_empty() {
                                         // Convert to ReceivedMessage format
@@ -1973,5 +2022,48 @@ mod tests {
         let retry_policy = push_config.retry_policy.unwrap();
         assert_eq!(retry_policy.min_backoff_seconds, 10);
         assert_eq!(retry_policy.max_backoff_seconds, 600);
+    }
+
+    #[test]
+    fn test_retry_duration_conversion_is_safe() {
+        let mut sub = Subscription {
+            name: "projects/test/subscriptions/sub".to_string(),
+            topic: "projects/test/topics/topic".to_string(),
+            push_config: Some(PushConfig {
+                push_endpoint: "https://example.com/hook".to_string(),
+                attributes: std::collections::HashMap::new(),
+                authentication_method: None,
+            }),
+            retry_policy: Some(RetryPolicy {
+                minimum_backoff: Some(prost_types::Duration {
+                    seconds: 0,
+                    nanos: 500_000_000,
+                }),
+                maximum_backoff: Some(prost_types::Duration {
+                    seconds: -5,
+                    nanos: 0,
+                }),
+            }),
+            ..Default::default()
+        };
+        let config = SubscriberService::subscription_to_config(&sub).unwrap();
+        let rp = config.push_config.unwrap().retry_policy.unwrap();
+        assert_eq!(rp.min_backoff_seconds, 1);
+        assert_eq!(rp.max_backoff_seconds, 1);
+
+        sub.retry_policy = Some(RetryPolicy {
+            minimum_backoff: Some(prost_types::Duration {
+                seconds: 1,
+                nanos: 1,
+            }),
+            maximum_backoff: Some(prost_types::Duration {
+                seconds: 8,
+                nanos: 0,
+            }),
+        });
+        let config = SubscriberService::subscription_to_config(&sub).unwrap();
+        let rp = config.push_config.unwrap().retry_policy.unwrap();
+        assert_eq!(rp.min_backoff_seconds, 2);
+        assert_eq!(rp.max_backoff_seconds, 8);
     }
 }

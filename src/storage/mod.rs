@@ -58,6 +58,12 @@ pub trait StorageBackend: Send + Sync {
     /// Delete a message using receipt handle.
     async fn delete_message(&self, queue_id: &str, receipt_handle: &str) -> Result<()>;
 
+    /// Delete a message by its ID (queue-scoped, no receipt handle needed).
+    async fn delete_message_by_id(&self, queue_id: &str, message_id: &str) -> Result<()>;
+
+    /// List all messages in a queue (available and in-flight) without changing state.
+    async fn list_messages(&self, queue_id: &str) -> Result<Vec<Message>>;
+
     /// Change message visibility timeout.
     async fn change_visibility(
         &self,

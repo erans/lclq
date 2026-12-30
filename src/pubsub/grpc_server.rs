@@ -61,6 +61,7 @@ pub async fn start_grpc_server(
             queue.clone(),
             backend.clone(),
         );
+        crate::pubsub::push_worker::recover_pending_push_messages(backend.as_ref(), &queue).await;
         (queue, Some(pool))
     };
 

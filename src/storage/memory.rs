@@ -571,6 +571,37 @@ impl StorageBackend for InMemoryBackend {
         Ok(())
     }
 
+    async fn delete_message_by_id(&self, queue_id: &str, message_id: &str) -> Result<()> {
+        debug!(queue_id = %queue_id, message_id = %message_id, "Deleting message by id");
+
+        let mut queues = self.inner.queues.write().await;
+        let queue = queues
+            .get_mut(queue_id)
+            .ok_or_else(|| Error::QueueNotFound(queue_id.to_string()))?;
+
+        queue
+            .available_messages
+            .retain(|m| m.message.id.0 != message_id);
+        queue
+            .in_flight_messages
+            .retain(|_, m| m.message.id.0 != message_id);
+        Ok(())
+    }
+
+    async fn list_messages(&self, queue_id: &str) -> Result<Vec<Message>> {
+        let queues = self.inner.queues.read().await;
+        let queue = queues
+            .get(queue_id)
+            .ok_or_else(|| Error::QueueNotFound(queue_id.to_string()))?;
+
+        Ok(queue
+            .available_messages
+            .iter()
+            .map(|m| m.message.clone())
+            .chain(queue.in_flight_messages.values().map(|m| m.message.clone()))
+            .collect())
+    }
+
     async fn change_visibility(
         &self,
         queue_id: &str,
@@ -1097,6 +1128,7 @@ mod tests {
                     max_attempts: 5,
                 }),
                 timeout_seconds: Some(30),
+                attributes: Default::default(),
             }),
         };
 
