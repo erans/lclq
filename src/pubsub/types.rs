@@ -29,6 +29,12 @@ pub enum ResourceName {
     },
 }
 
+/// Queue id used to store messages for a subscription. Kept distinct from topic
+/// queue ids (`project:name`) so topics and subscriptions can share a name.
+pub fn subscription_queue_id(subscription_id: &str) -> String {
+    format!("sub:{}", subscription_id)
+}
+
 impl ResourceName {
     /// Parse a resource name string into a ResourceName.
     pub fn parse(name: &str) -> Result<Self> {

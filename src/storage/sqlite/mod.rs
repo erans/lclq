@@ -63,7 +63,9 @@ impl SqliteBackend {
             .map_err(|e| Error::StorageError(format!("Failed to connect to SQLite: {}", e)))?;
 
         // Run migrations
-        sqlx::migrate!("./migrations/sqlite")
+        let migrator = sqlx::migrate!("./migrations/sqlite");
+        Self::repair_legacy_push_migration(&pool, &migrator).await?;
+        migrator
             .run(&pool)
             .await
             .map_err(|e| Error::StorageError(format!("Failed to run migrations: {}", e)))?;
@@ -71,6 +73,92 @@ impl SqliteBackend {
         info!("SQLite backend initialized successfully");
 
         Ok(Self { pool })
+    }
+
+    /// Repair migration history for DBs created by v0.2.0-v0.2.2, which edited the push
+    /// columns into the initial migration instead of adding a new one. Those DBs already
+    /// have the columns, so record the restored checksum and mark the push migration applied.
+    async fn repair_legacy_push_migration(
+        pool: &SqlitePool,
+        migrator: &sqlx::migrate::Migrator,
+    ) -> Result<()> {
+        let table_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+        )
+        .fetch_one(pool)
+        .await
+        .map_err(|e| Error::StorageError(format!("Failed to inspect migrations table: {}", e)))?;
+        if table_count == 0 {
+            return Ok(());
+        }
+
+        let stored: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT checksum FROM _sqlx_migrations WHERE version = 20250101000000",
+        )
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| Error::StorageError(format!("Failed to read migration checksum: {}", e)))?;
+        let Some(stored) = stored else {
+            return Ok(());
+        };
+        let Some(initial) = migrator
+            .migrations
+            .iter()
+            .find(|m| m.version == 20250101000000)
+        else {
+            return Ok(());
+        };
+        if stored == initial.checksum.as_ref() {
+            return Ok(());
+        }
+        let Some(push) = migrator
+            .migrations
+            .iter()
+            .find(|m| m.version == 20250103000000)
+        else {
+            return Ok(());
+        };
+
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('subscriptions')")
+                .fetch_all(pool)
+                .await
+                .map_err(|e| {
+                    Error::StorageError(format!("Failed to read subscriptions columns: {}", e))
+                })?;
+        let has_push_columns = [
+            "push_endpoint",
+            "retry_min_backoff_seconds",
+            "retry_max_backoff_seconds",
+            "retry_max_attempts",
+            "push_timeout_seconds",
+        ]
+        .iter()
+        .all(|col| columns.iter().any(|c| c == col));
+        if !has_push_columns {
+            return Ok(());
+        }
+
+        info!("Repairing legacy push subscription migration history");
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = 20250101000000")
+            .bind(initial.checksum.as_ref())
+            .execute(pool)
+            .await
+            .map_err(|e| {
+                Error::StorageError(format!("Failed to repair migration checksum: {}", e))
+            })?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+             VALUES (?, ?, TRUE, ?, -1)",
+        )
+        .bind(push.version)
+        .bind(push.description.as_ref())
+        .bind(push.checksum.as_ref())
+        .execute(pool)
+        .await
+        .map_err(|e| Error::StorageError(format!("Failed to record push migration: {}", e)))?;
+
+        Ok(())
     }
 
     /// Process expired visibility timeouts and return messages to available state.
@@ -921,6 +1009,25 @@ impl StorageBackend for SqliteBackend {
         Ok(())
     }
 
+    async fn delete_message_by_id(&self, queue_id: &str, message_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM messages WHERE queue_id = ? AND id = ?")
+            .bind(queue_id)
+            .bind(message_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| Error::StorageError(format!("Failed to delete message: {}", e)))?;
+        Ok(())
+    }
+
+    async fn list_messages(&self, queue_id: &str) -> Result<Vec<Message>> {
+        let rows = sqlx::query("SELECT * FROM messages WHERE queue_id = ?")
+            .bind(queue_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| Error::StorageError(format!("Failed to list messages: {}", e)))?;
+        rows.iter().map(|row| self.parse_message_row(row)).collect()
+    }
+
     async fn change_visibility(
         &self,
         queue_id: &str,
@@ -1079,6 +1186,11 @@ impl StorageBackend for SqliteBackend {
             } else {
                 (None, None, None, None, None)
             };
+        let push_attributes = config
+            .push_config
+            .as_ref()
+            .filter(|pc| !pc.attributes.is_empty())
+            .and_then(|pc| serde_json::to_string(&pc.attributes).ok());
 
         sqlx::query(
             r#"
@@ -1087,9 +1199,9 @@ impl StorageBackend for SqliteBackend {
                 filter, dead_letter_topic_id, max_delivery_attempts,
                 retain_acked_messages, message_retention_duration,
                 push_endpoint, retry_min_backoff_seconds, retry_max_backoff_seconds,
-                retry_max_attempts, push_timeout_seconds,
+                retry_max_attempts, push_timeout_seconds, push_config,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&config.id)
@@ -1098,8 +1210,18 @@ impl StorageBackend for SqliteBackend {
         .bind(config.ack_deadline_seconds as i64)
         .bind(config.enable_message_ordering)
         .bind(&config.filter)
-        .bind(config.dead_letter_policy.as_ref().map(|dlp| dlp.dead_letter_topic.clone()))
-        .bind(config.dead_letter_policy.as_ref().map(|dlp| dlp.max_delivery_attempts as i64))
+        .bind(
+            config
+                .dead_letter_policy
+                .as_ref()
+                .map(|dlp| dlp.dead_letter_topic.clone()),
+        )
+        .bind(
+            config
+                .dead_letter_policy
+                .as_ref()
+                .map(|dlp| dlp.max_delivery_attempts as i64),
+        )
         .bind(false) // retain_acked_messages - not in SubscriptionConfig yet
         .bind(config.message_retention_duration as i64)
         .bind(push_endpoint)
@@ -1107,6 +1229,7 @@ impl StorageBackend for SqliteBackend {
         .bind(retry_max_backoff)
         .bind(retry_max_attempts)
         .bind(push_timeout)
+        .bind(push_attributes)
         .bind(now)
         .bind(now)
         .execute(&self.pool)
@@ -1132,7 +1255,7 @@ impl StorageBackend for SqliteBackend {
                    filter, dead_letter_topic_id, max_delivery_attempts,
                    message_retention_duration,
                    push_endpoint, retry_min_backoff_seconds, retry_max_backoff_seconds,
-                   retry_max_attempts, push_timeout_seconds
+                   retry_max_attempts, push_timeout_seconds, push_config
             FROM subscriptions
             WHERE id = ?
             "#,
@@ -1184,6 +1307,10 @@ impl StorageBackend for SqliteBackend {
                 timeout_seconds: row
                     .get::<Option<i64>, _>("push_timeout_seconds")
                     .map(|v| v as u32),
+                attributes: row
+                    .get::<Option<String>, _>("push_config")
+                    .and_then(|json| serde_json::from_str(&json).ok())
+                    .unwrap_or_default(),
             })
         } else {
             None
@@ -1228,7 +1355,7 @@ impl StorageBackend for SqliteBackend {
                    filter, dead_letter_topic_id, max_delivery_attempts,
                    message_retention_duration,
                    push_endpoint, retry_min_backoff_seconds, retry_max_backoff_seconds,
-                   retry_max_attempts, push_timeout_seconds
+                   retry_max_attempts, push_timeout_seconds, push_config
             FROM subscriptions
             ORDER BY name
             "#,
@@ -1281,6 +1408,10 @@ impl StorageBackend for SqliteBackend {
                     timeout_seconds: row
                         .get::<Option<i64>, _>("push_timeout_seconds")
                         .map(|v| v as u32),
+                    attributes: row
+                        .get::<Option<String>, _>("push_config")
+                        .and_then(|json| serde_json::from_str(&json).ok())
+                        .unwrap_or_default(),
                 })
             } else {
                 None

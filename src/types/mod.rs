@@ -224,6 +224,34 @@ pub struct PushConfig {
     pub retry_policy: Option<RetryPolicy>,
     /// HTTP request timeout in seconds.
     pub timeout_seconds: Option<u32>,
+    /// Attributes sent as query parameters on push delivery.
+    #[serde(default)]
+    pub attributes: HashMap<String, String>,
+}
+
+impl PushConfig {
+    /// Validate that the push endpoint is an HTTP or HTTPS URL.
+    pub fn validate_endpoint(&self) -> crate::Result<()> {
+        let invalid = |reason: String| {
+            crate::error::Error::Validation(crate::error::ValidationError::InvalidParameter {
+                name: "pushEndpoint".to_string(),
+                reason,
+            })
+        };
+        let url = reqwest::Url::parse(&self.endpoint).map_err(|e| {
+            invalid(format!(
+                "Invalid push endpoint URL '{}': {}",
+                self.endpoint, e
+            ))
+        })?;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+            return Err(invalid(format!(
+                "Push endpoint must be an http or https URL: {}",
+                self.endpoint
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Retry policy for push deliveries.
@@ -312,6 +340,7 @@ mod tests {
             endpoint: "https://example.com/webhook".to_string(),
             retry_policy: Some(RetryPolicy::default()),
             timeout_seconds: Some(30),
+            attributes: Default::default(),
         };
 
         assert_eq!(push_config.endpoint, "https://example.com/webhook");
@@ -342,6 +371,7 @@ mod tests {
                 endpoint: "https://example.com/hook".to_string(),
                 retry_policy: None,
                 timeout_seconds: None,
+                attributes: Default::default(),
             }),
         };
 
